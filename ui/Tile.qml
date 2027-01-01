@@ -5,6 +5,7 @@ Item {
     id: tile
     required property var card
     required property var host
+    property bool scrolling: false
     property bool hot: track.hovered
     HoverHandler { id: track }
     Rectangle {
@@ -30,7 +31,7 @@ Item {
         Loader {
             id: hoverMovie
             anchors.fill: art
-            active: tile.hot && !!tile.card.motion && !tile.host.otherMenus && !tile.host.dragging
+            active: tile.hot && !tile.scrolling && !!tile.card.motion && !tile.host.otherMenus && !tile.host.dragging
             sourceComponent: AnimatedImage {
                 objectName: "hoverAnimation"
                 source: tile.card.motion || ""

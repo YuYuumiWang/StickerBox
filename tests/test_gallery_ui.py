@@ -71,6 +71,131 @@ def exercise(qt, win, api):
     def offset():
         return grid.property("contentY") - grid.property("originY")
 
+    def check_wheel():
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QWheelEvent
+
+        surface = find("galleryWheel")
+        bar = find("galleryScrollBar")
+        qt.styleHints().setWheelScrollLines(3)  # Only this offscreen test process.
+        point = grid.mapToScene(QPointF(72, 59))
+        row = grid.property("cellHeight")
+        bottom = grid.property("contentHeight") - grid.height()
+
+        def send(dy=-120, pixels=0, dx=0, at=point):
+            wheel = QWheelEvent(at, QPointF(win.mapToGlobal(at.toPoint())), QPoint(0, pixels),
+                                QPoint(dx, dy), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+            wheel.setTimestamp(time.monotonic_ns() // 1_000_000)
+            qt.sendEvent(win, wheel)
+
+        def settled():
+            wait(lambda: not surface.property("scrolling") and not grid.property("moving"))
+            return offset()
+
+        def near(y):
+            actual = settled()
+            assert abs(actual - y) <= 1, (actual, y)
+
+        # Even if several messages arrive before a single frame renders,
+        # keep the distance from all of them. Coalesced deltas also count.
+        send()
+        near(row / 2)
+        send(120)
+        near(0)
+        for _ in range(6):
+            send()
+        burst = settled()
+        assert 4 * row < burst <= 6 * row, (burst, row)
+        send(720)
+        near(0)
+        send(-720)
+        near(5.5 * row)
+        send(720)
+        near(0)
+
+        # A fourth of a notch is not a whole notch. Pixel deltas take
+        # precedence, and neither horizontal nor sidebar input moves the grid.
+        for _ in range(4):
+            send(-30)
+        near(row / 2)
+        send(-120, pixels=-11)
+        send(0, dx=120)
+        send(at=QPointF(65, 130))
+        near(row / 2 + 11)
+        send(-480)
+        here = offset()
+        send(120)
+        near(here - row / 2)
+
+        # At either edge, a turn in the other direction must respond at once.
+        grid.setProperty("contentY", grid.property("originY") + bottom - 16)
+        for _ in range(4):
+            send()
+        near(bottom)
+        send(120)
+        near(bottom - row / 2)
+        grid.positionViewAtBeginning()
+        event()
+        send(120)
+        near(0)
+
+        # A click during scrolling must hit the tile under the pointer, not
+        # a later one. A modal viewer must not scroll the grid behind it.
+        pos = point.toPoint()
+        QTest.mouseMove(win, pos)
+        event()
+        send(-360)
+        assert surface.property("scrolling")
+        QTest.mousePress(win, Qt.LeftButton, Qt.NoModifier, pos)
+        assert not surface.property("scrolling")
+        QTest.mouseRelease(win, Qt.LeftButton, Qt.NoModifier, pos)
+        wait(lambda: viewer.property("visible"))
+        assert prop(viewer, "doc")["key"] == api.cards.rows[0]["key"]
+        send(-240)
+        near(0)
+        QTest.keyClick(win, Qt.Key_Escape)
+        wait(lambda: not viewer.property("visible"))
+
+        # The pending wheel action must not capture a drag or send a file.
+        with patch("bridge.QDrag") as drag:
+            drag.return_value.exec.return_value = Qt.IgnoreAction
+            send(-240)
+            QTest.mousePress(win, Qt.LeftButton, Qt.NoModifier, pos)
+            QTest.mouseMove(win, pos + QPoint(18, 5))
+            QTest.mouseRelease(win, Qt.LeftButton, Qt.NoModifier, pos + QPoint(18, 5))
+            drag.return_value.exec.assert_called_once()
+            assert not viewer.property("visible")
+            near(0)
+
+        # Drag the real scrollbar while the wheel animation is still pending.
+        grip = bar.mapToScene(QPointF(bar.width() / 2, 4)).toPoint()
+        send(-240)
+        QTest.mousePress(win, Qt.LeftButton, Qt.NoModifier, grip)
+        assert bar.property("pressed") and not surface.property("scrolling")
+        end = grip + QPoint(0, 80)
+        QTest.mouseMove(win, end)
+        QTest.mouseRelease(win, Qt.LeftButton, Qt.NoModifier, end)
+        assert settled() > row * 2
+        grid.positionViewAtBeginning()
+        event()
+        win.setProperty("compact", True)
+        event(50)
+        send()
+        near(grid.property("cellHeight") / 2)
+        send(-240)
+        win.setProperty("compact", False)
+        event(50)
+        assert not surface.property("scrolling")
+
+        send(-360)
+        api.filter("", "all", "stars", "", "latest")
+        wait(lambda: not api.cards.rows)
+        send()
+        near(0)
+        api.filter("", "all", "all", "", "latest")
+        wait(lambda: len(api.cards.rows) == 200)
+        near(0)
+
     def delete_from(name, capped):
         point = grid.mapToScene(QPointF(grid.property("cellWidth") * .5,
                                         grid.property("cellHeight") * 1.26)).toPoint()
@@ -94,6 +219,7 @@ def exercise(qt, win, api):
     try:
         win.resize(1030, 720)
         wait(lambda: len(api.cards.rows) == 200)
+        check_wheel()
         grid.setProperty("contentY", 1875)
         event(100)
         before = offset()

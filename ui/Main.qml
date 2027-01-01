@@ -327,12 +327,26 @@ ApplicationWindow {
             cellHeight: Math.round((cellWidth - 15) * .88) + 47
             cacheBuffer: 380
             model: cards
-            ScrollBar.vertical: ScrollBar { width: 9; policy: ScrollBar.AsNeeded }
+            ScrollBar.vertical: ScrollBar {
+                id: galleryBar
+                objectName: "galleryScrollBar"
+                width: 9; policy: ScrollBar.AsNeeded
+            }
             delegate: Item {
                 required property var card
                 width: grid.cellWidth; height: grid.cellHeight
-                Tile { width: parent.width - 15; height: parent.height - 14; card: parent.card; host: win }
+                Tile {
+                    width: parent.width - 15; height: parent.height - 14
+                    card: parent.card; host: win
+                    scrolling: galleryWheel.scrolling || grid.moving
+                }
             }
+        }
+        GalleryWheel {
+            id: galleryWheel
+            objectName: "galleryWheel"
+            view: grid
+            enabled: !win.menus && !win.dragging && !galleryBar.pressed && !grid.dragging
         }
         Column {
             visible: grid.count === 0 && win.loaded
