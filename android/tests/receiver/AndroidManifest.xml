@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cn.stickerbox.probe">
+  <application android:allowBackup="false" android:label="Box Probe" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <activity android:name=".Probe" android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.SEND"/>
+        <category android:name="android.intent.category.DEFAULT"/>
+        <data android:mimeType="image/*"/>
+      </intent-filter>
+    </activity>
+    <provider android:name=".Sample" android:authorities="cn.stickerbox.probe.sample"
+        android:exported="false" android:grantUriPermissions="true"/>
+  </application>
+</manifest>
