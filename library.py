@@ -107,7 +107,86 @@ def replace_bytes(path, data):
     os.replace(tmp, path)
 
 
-def add(db, source):
+def qq_id(name):
+    key = Path(name).stem.lower()
+    return key if re.fullmatch("[0-9a-f]{32}", key) else None
+
+
+def preview_targets(db, key=0):
+    """Return unambiguous, active QQ previews, not a list of unrelated cache files."""
+    rows = db.execute("""SELECT id,name,digest FROM stickers
+                      WHERE is_preview=1 AND removed=0 AND animated=0""")
+    targets, ambiguous = {}, set()
+    for row in rows:
+        code = qq_id(row["name"])
+        if not code:
+            continue
+        if code in targets:
+            ambiguous.add(code)
+        targets[code] = row
+    return {code: r for code, r in targets.items()
+            if code not in ambiguous and (not key or r["id"] == key)}
+
+
+def _content_id(data):
+    # QQ uses the original file's MD5 for the preview basename. It is a lookup
+    # key only. The catalogue continues to identify stored bytes by SHA-256.
+    return hashlib.md5(data, usedforsecurity=False).hexdigest()
+
+
+def _counterpart(db, code, is_preview):
+    """Resolve an exact QQ basename, protecting any matching recycled record."""
+    rows = db.execute("""SELECT id,digest,name,removed FROM stickers
+                       WHERE is_preview<>? AND substr(name,1,32)=? COLLATE NOCASE
+                       ORDER BY removed DESC""", (is_preview, code))
+    matches = [r for r in rows if qq_id(r["name"]) == code]
+    if len(matches) == 1 or (matches and matches[0]["removed"]):
+        return matches[0]
+    return None
+
+
+def _check_animation(raw):
+    """A decodable first frame alone does not mean the download is complete."""
+    with Image.open(io.BytesIO(raw)) as image:
+        for n in range(image.n_frames):
+            image.seek(n)
+            if image.width * image.height > 40_000_000:
+                raise ValueError("动图画面过大")
+            image.load()
+
+
+def recover_animations(db, targets, candidates, progress=lambda *a: None, stop=lambda: False):
+    """Try exact originals only. Missing, stale or unsuitable files cannot create new rows."""
+    result = dict(checked=len(targets), restored=[], still=0, failed=0, skipped=0)
+    for n, (code, row) in enumerate(targets.items(), 1):
+        if stop():
+            break
+        bad = False
+        for path in candidates.get(code, ()):
+            if stop():
+                return result
+            try:
+                state = add(db, path, expected_preview=row)
+            except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+                bad = True
+                continue
+            if state == "mismatch":
+                continue
+            if state == "added":
+                result["restored"].append(row["id"])
+            elif state == "still":
+                result["still"] += 1
+            else:
+                result["skipped"] += 1
+            break
+        else:
+            result["failed"] += int(bad)
+        if n == len(targets) or n % 32 == 0:
+            progress("recover", n, len(targets))
+    return result
+
+
+def add(db, source, *, expected_preview=None):
     """Copy original bytes unmodified. The source is never opened for writing."""
     is_preview = False
     if isinstance(source, bytes):
@@ -116,47 +195,75 @@ def add(db, source):
         stamp = int(time.time())
     else:
         f = Path(source)
+        if expected_preview is not None and (f.is_symlink() or not f.is_file()):
+            return "mismatch"
         info = f.stat()
         if not (0 < info.st_size <= 100 * 1024**2):
             raise ValueError("文件为空或超过 100 MB")
         raw, name, stamp = f.read_bytes(), f.name, int(info.st_mtime)
         is_preview = (f.parent.name.lower() == "thumb"
                       and f.parent.parent.name.lower() == "personal_emoji")
+    upgrade = None
+    code = None
+    if expected_preview is not None:
+        code = qq_id(expected_preview["name"])
+        if not code or _content_id(raw) != code:
+            return "mismatch"
+        upgrade = expected_preview
+        is_preview = False
     digest = hashlib.sha256(raw).hexdigest()
     old = db.execute("SELECT * FROM stickers WHERE digest=?", (digest,)).fetchone()
     if old and old["removed"]:
         return "hidden"
+    if old and expected_preview is not None:
+        return "duplicate"
     if old and original(old).exists() and preview(old).exists():
-        if old["is_preview"] and not is_preview:
+        if old["is_preview"] and not is_preview and _content_id(raw) == qq_id(old["name"]):
             with db:
                 db.execute("UPDATE stickers SET is_preview=0 WHERE id=? AND removed=0", (old["id"],))
         return "duplicate"
-    upgrade = None
-    if not old and re.fullmatch(r"[a-fA-F0-9]{32}", Path(name).stem):
-        match = db.execute("""SELECT id,digest,is_preview,removed FROM stickers WHERE
-            substr(name,1,32)=? COLLATE NOCASE AND is_preview<>?""",
-            (Path(name).stem, is_preview)).fetchone()
+    if not old and upgrade is None and qq_id(name):
+        match = _counterpart(db, qq_id(name), is_preview)
         if match and match["removed"]:
             return "hidden"
         if match and is_preview:
             return "duplicate"
         upgrade = match
     frame, ext, anim = picture(io.BytesIO(raw))
+    if expected_preview is not None and not anim:
+        return "still"
+    if anim and not old and not is_preview and (expected_preview is not None or not isinstance(source, bytes)):
+        # A user may have saved the original under a different filename.
+        # Never infer an animation upgrade from a matching filename alone.
+        if expected_preview is None:
+            code = _content_id(raw)
+            upgrade = _counterpart(db, code, False)
+            if upgrade and upgrade["removed"]:
+                return "hidden"
+        if upgrade:
+            _check_animation(raw)
+            name = Path(upgrade["name"]).stem + "." + ext
     data = {"digest": digest, "ext": ext}
     w, h = frame.size
     frame.thumbnail((420, 420), Image.Resampling.LANCZOS)
     stream = io.BytesIO()
     frame.save(stream, format="WEBP", quality=90, method=2)
-    values = (digest, ext, name, w, h, int(anim), len(raw), time.time_ns(), stamp,
-              visual(frame).tobytes(), is_preview)
+    feature = visual(frame).tobytes()
     with db:
         # Decoding may have taken a while. A deletion meanwhile must not turn a
         # preview into a different, newly imported original in the recycle bin.
         if not db.in_transaction:
             db.execute("BEGIN IMMEDIATE")
-        prior = upgrade or old
-        if prior and not db.execute("SELECT 1 FROM stickers WHERE id=? AND digest=? AND removed=0",
-                                    (prior["id"], prior["digest"])).fetchone():
+        if upgrade:
+            current = db.execute("""SELECT name FROM stickers
+                WHERE id=? AND digest=? AND removed=0 AND is_preview=1""",
+                (upgrade["id"], upgrade["digest"])).fetchone()
+            if not current or current["name"] != upgrade["name"]:
+                return "hidden"
+            if db.execute("SELECT 1 FROM stickers WHERE digest=?", (digest,)).fetchone():
+                return "duplicate"
+        elif old and not db.execute("SELECT 1 FROM stickers WHERE id=? AND digest=? AND removed=0",
+                                    (old["id"], old["digest"])).fetchone():
             return "hidden"
         replace_bytes(original(data), raw)
         replace_bytes(preview(data), stream.getvalue())
@@ -164,13 +271,16 @@ def add(db, source):
             db.execute("""INSERT OR IGNORE INTO replaced_previews(sticker_id,digest,ext)
                        SELECT id,digest,ext FROM stickers WHERE id=? AND is_preview=1""",
                        (upgrade["id"],))
+            # Preserve both ordering timestamps as well as user edits and usage.
             db.execute("""UPDATE stickers SET digest=?,ext=?,name=?,width=?,height=?,animated=?,
-                bytes=?,imported=?,source_time=?,feature=?,is_preview=?,caption=NULL,model=NULL,
-                vector=NULL WHERE id=?""", values + (upgrade["id"],))
+                bytes=?,feature=?,is_preview=0,caption=NULL,model=NULL,vector=NULL WHERE id=?""",
+                (digest, ext, name, w, h, int(anim), len(raw), feature, upgrade["id"]))
         else:
             db.execute("""INSERT OR IGNORE INTO stickers
                        (digest,ext,name,width,height,animated,bytes,imported,source_time,feature,is_preview)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""", values)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                       (digest, ext, name, w, h, int(anim), len(raw), time.time_ns(), stamp,
+                        feature, is_preview))
     return "added" if not old else "duplicate"
 
 
@@ -250,8 +360,8 @@ def index_pending(progress=lambda *a: None, stop=lambda: False):
                 text = ocr_local.recognize(frame) if ocr and r["needs_text"] else None
                 with db:
                     db.execute("""UPDATE stickers SET vector=COALESCE(?,vector), model=COALESCE(?,model),
-                               caption=COALESCE(?,caption) WHERE id=?""",
-                               (vec, semantic.MODEL_ID if vec is not None else None, text, r["id"]))
+                               caption=COALESCE(?,caption) WHERE id=? AND digest=? AND removed=0""",
+                               (vec, semantic.MODEL_ID if vec is not None else None, text, r["id"], r["digest"]))
             except Exception:
                 if errors < 3:
                     LOG.exception("索引出错 id=%s", r["id"])

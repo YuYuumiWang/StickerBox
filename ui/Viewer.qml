@@ -38,6 +38,15 @@ Panel {
         if (next) show(next,memo.activeFocus || tags.activeFocus)
         else host.say(step < 0 ? "已经是第一张" : "已经是最后一张")
     }
+    function refreshPreview() {
+        if (!visible || !ready || !doc.preview) return
+        const latest = api.details(doc.key)
+        if (latest.key && !latest.preview && !latest.removed) {
+            // Keep any unsaved text and the current keyboard focus.
+            doc = latest
+            animated.paused = false
+        }
+    }
     onAboutToHide: { commit(); ready = false }
     onClosed: doc = ({})
     Shortcut { sequence: "Ctrl+Return"; enabled: box.visible; onActivated: box.close() }
@@ -63,6 +72,15 @@ Panel {
             Rectangle { anchors.verticalCenter: parent.verticalCenter; visible: !!box.doc.preview; width: 68; height: 22; color: "#fff1dc"; radius: 6
                 Text { anchors.centerIn: parent; text: "仅预览图"; color: "#925612"; font.pixelSize: 12 }
             }
+            Btn { objectName: "restoreAnimation"; height: 32; fsize: 13; glyphName: "sync"; kind: "soft"
+                visible: !!box.doc.preview && !box.doc.removed; enabled: !box.host.phase
+                text: box.host.phase === "recover" ? "正在查找" : "补全动图"
+                tip: "在本机各 QQ 个人表情目录中查找这张图的动图原件"
+                onClicked: api.recoverAnimations(box.doc.key, false) }
+            Btn { objectName: "chooseAnimation"; height: 32; fsize: 13; kind: "line"; text: "选择原件"
+                visible: !!box.doc.preview && !box.doc.removed; enabled: !box.host.phase
+                tip: "选择从 QQ 保存的原文件，只替换编号和内容匹配的动图"
+                onClicked: api.recoverAnimations(box.doc.key, true) }
         }
         Row {
             anchors.right: parent.right
@@ -103,6 +121,7 @@ Panel {
                 }
                 AnimatedImage {
                     id: animated
+                    objectName: "detailAnimation"
                     anchors.fill: parent
                     anchors.margins: 10
                     source: box.doc.animated ? box.doc.image : ""

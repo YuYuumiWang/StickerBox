@@ -106,7 +106,7 @@ ApplicationWindow {
     onClosing: if (viewer.visible) viewer.commit()
     Connections {
         target: api
-        function onLoaded(data) { win.stats=data; win.loaded=true; picks.sync() }
+        function onLoaded(data) { win.stats=data; win.loaded=true; picks.sync(); viewer.refreshPreview() }
         function onProgress(name,i,n) {win.phase=name; win.done=i; win.total=n}
         function onNotice(s) { win.say(s) }
         function onTrashed(key) { win.say("已移入回收站，1 小时内可恢复",key) }
@@ -212,7 +212,7 @@ ApplicationWindow {
                 }
                 Text {
                     x: 29; y: 11; font.pixelSize: 13; font.bold: true; color: "#424b63"
-                    text: win.phase==="index" ? "正在识别图片" : win.phase==="import" ? "正在导入" :
+                    text: win.phase==="recover" ? "正在查找动图" : win.phase==="index" ? "正在识别图片" : win.phase==="import" ? "正在导入" :
                           win.stats.visualReady === false ? "基础检索" :
                           win.stats.indexed < win.stats.total ? "索引未完成" : "本地索引就绪"
                 }
@@ -244,7 +244,7 @@ ApplicationWindow {
             Btn { glyphName: "pin"; tip: win.pinned ? "取消窗口置顶" : "窗口置顶，方便拖入 QQ"; height: 38; kind: win.pinned ? "soft" : "ghost"; onClicked: win.setTop() }
             Btn { objectName: "randomButton"; glyphName: "shuffle"; text: main.width < 615 ? "随机" : "随机推荐"; tip: "从全部表情随机抽 6 张，Ctrl + R"
                   visible: win.section !== "deleted"; enabled: win.loaded; height: 38; kind: "soft"; onClicked: picks.draw() }
-            Btn { glyphName: "sync"; text: main.width < 615 ? "" : "从 QQ 导入"; tip: "从 QQ 导入"; Accessible.name: tip; height: 38; kind: "line"; onClicked: win.showQQ() }
+            Btn { objectName: "qqImport"; glyphName: "sync"; text: main.width < 615 ? "" : "从 QQ 导入"; tip: "从 QQ 导入"; Accessible.name: tip; height: 38; kind: "line"; onClicked: win.showQQ() }
             Btn { id: importBtn; glyphName: "add"; text: "导入表情"; height: 38; kind: "primary"; onClicked: imports.open() }
         }
         Rectangle {
@@ -415,7 +415,7 @@ ApplicationWindow {
     }
     Panel {
         id: qqPanel
-        width: 476; height: 302 + accounts.height
+        width: 476; height: 302 + accounts.height + (recoveryHint.visible ? 46 : 0)
         Column {
             x: 28; y: 26; width: parent.width - 56; spacing: 14
             Text { text: "从 QQ 导入"; font.pixelSize: 21; color: "#242a44"; font.bold: true }
@@ -438,8 +438,15 @@ ApplicationWindow {
                 }
             }
             CheckBox { id: includePreviews; checked:true; text:"缺少原图时，保留本地 PNG 预览"; font.pixelSize:14; height:32 }
+            Text { id: recoveryHint; visible: win.stats.previews > 0; width: parent.width
+                wrapMode: Text.Wrap; font.pixelSize: 13; color: "#594fbd"; lineHeight: 1.25
+                text: "「补全动图」仅核对图库中已有的 " + (win.stats.previews || 0) + " 张预览，从本机各 QQ 个人表情目录查找原件，不导入其他表情。" }
             Text { width: parent.width; wrapMode: Text.Wrap; font.pixelSize:13; color:"#828ba1"; lineHeight:1.45; text: "只读取本机表情缓存，不读取聊天记录或改动 QQ 文件。会跳过回收站中的表情。已彻底删除的表情若仍在 QQ，可能重新导入。" }
         }
+        Btn { objectName: "restoreAnimationBatch"; visible: recoveryHint.visible
+            anchors.left: parent.left; anchors.bottom:parent.bottom; anchors.margins:24
+            text: "补全动图"; glyphName: "sync"; kind: "soft"; enabled: !win.phase
+            onClicked: {qqPanel.close(); api.recoverAnimations(0, false)} }
         Row {
             anchors.right: parent.right; anchors.bottom:parent.bottom; anchors.margins:24; spacing:10
             Btn { text:"取消"; onClicked:qqPanel.close() }

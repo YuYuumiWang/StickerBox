@@ -36,6 +36,7 @@ def display(r, why=""):
     deadline = ((r["removed_at"] + recycle.HOUR_NS + 999_999) // 1_000_000
                 if r["removed"] and r["removed_at"] is not None else 0)
     return dict(key=r["id"], thumb=url(lib.preview(r)), note=r["note"], tags=r["tags"],
+                motion=url(lib.original(r)) if r["animated"] and not r["removed"] else "",
                 caption=r["caption"] or "", star=bool(r["star"]), animated=bool(r["animated"]),
                 preview=bool(r["is_preview"]), reason=why, removed=bool(r["removed"]),
                 expiresAt=float(deadline))
@@ -109,7 +110,7 @@ def search(params, ref):
             sort = "used DESC"
         elif section == "deleted":
             sort = "removed_at DESC, id DESC"
-        cols = "id, digest, name, note, tags, caption, star, animated, removed, removed_at, is_preview"
+        cols = "id, digest, ext, name, note, tags, caption, star, animated, removed, removed_at, is_preview"
         if mode == "image" or (query and mode != "text"):
             cols += ", model, vector"
         if mode == "image":
@@ -281,7 +282,7 @@ class Bridge(QObject):
         if not self._sample:
             return []
         marks = ",".join("?" for _ in self._sample)
-        rows = self.db.execute(f"""SELECT id,digest,note,tags,caption,star,animated,is_preview,
+        rows = self.db.execute(f"""SELECT id,digest,ext,note,tags,caption,star,animated,is_preview,
                                    removed,removed_at FROM stickers
                                    WHERE removed=0 AND id IN ({marks})""", self._sample)
         by_id = {r["id"]: display(r) for r in rows}
@@ -513,6 +514,50 @@ class Bridge(QObject):
         else:
             self.notice.emit("在该账号的目录中未找到本地图片")
 
+    @Slot(int, bool)
+    def recoverAnimations(self, key, manual):
+        if self.busy:
+            self.notice.emit("正在处理上一批图片，请稍后再试")
+            return
+        if key:
+            row = self.row(key)
+            if not row or row["removed"] or not row["is_preview"]:
+                self.notice.emit("这张表情已不是待补全的预览图")
+                return
+        path = ""
+        if manual:
+            if not key:
+                return
+            path, _ = QFileDialog.getOpenFileName(None, "选择从 QQ 保存的原始动图", "",
+                "图片 (*.gif *.jpg *.jpeg *.png *.apng *.webp *.avif *.dat);;所有文件 (*)")
+            if not path:
+                return
+        self.begin([], recovery=(key, path))
+
+    def recover(self, key, path):
+        self.progress.emit("recover", 0, 0)
+        with closing(lib.connect()) as db:
+            targets = lib.preview_targets(db, key)
+            if not targets:
+                return "没有可按 QQ 文件编号补全的预览图"
+            candidates = ({code: [path] for code in targets} if path else
+                          qqfolders.animation_candidates(set(targets)))
+            result = lib.recover_animations(db, targets, candidates, self.progress.emit, self.stop.is_set)
+        count = len(result["restored"])
+        if count:
+            self.partial.emit()
+            return "已补回动图原件" if key else f"已补回 {count} 张动图，其余表情保持原样"
+        if key and result["still"]:
+            return "匹配的原件只有一帧，已保留现有预览"
+        if result["failed"]:
+            return "部分原件读取失败或不完整，已保留现有预览"
+        if result["skipped"] and key:
+            return "原件已在图库中，或这张预览已变化"
+        if path:
+            return "所选文件与这张预览的 QQ 编号不符，未替换"
+        return ("个人表情缓存中没有匹配的动图，可点「选择原件」" if key
+                else "未找到可补全的动图，现有预览已保留")
+
     @Slot(str)
     def choose(self, kind):
         filt = "图片 (*.png *.gif *.jpg *.jpeg *.jfif *.webp *.bmp *.apng *.avif)"
@@ -588,14 +633,14 @@ class Bridge(QObject):
     def retry(self):
         self.begin([])
 
-    def begin(self, sources):
+    def begin(self, sources, recovery=None):
         if self.busy:
             self.notice.emit("正在处理上一批图片，请稍后再试")
             return
         self.busy = True
-        self.worker.submit(self.process, sources)
+        self.worker.submit(self.process, sources, recovery)
 
-    def process(self, sources):
+    def process(self, sources, recovery=None):
         last = 0.
         def update(phase, current, total):
             nonlocal last
@@ -605,7 +650,9 @@ class Bridge(QObject):
                 self.partial.emit()
         msg = ""
         try:
-            if sources:
+            if recovery is not None:
+                msg = self.recover(*recovery)
+            elif sources:
                 self.progress.emit("import", 0, 0)
                 n = lib.import_all(sources, update, self.stop.is_set)
                 msg = f"新增 {n['added']} 张，跳过 {n['duplicate']} 张已有表情"
@@ -615,7 +662,10 @@ class Bridge(QObject):
                     msg += f"，{n['failed']} 张无法读取"
                 self.notice.emit(msg)
             errors = lib.index_pending(update, self.stop.is_set)
-            if errors:
+            if recovery is not None:
+                if errors:
+                    msg += f"，{errors} 张图片索引未完成"
+            elif errors:
                 msg = f"{errors} 张图片未能完成索引"
             elif sources and n["added"] and lib.semantic.available():
                 msg = f"已为 {n['added']} 张新表情建立索引"

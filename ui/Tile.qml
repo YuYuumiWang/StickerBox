@@ -23,6 +23,22 @@ Item {
             smooth: true
             sourceSize: Qt.size(360,360)
             source: tile.card.thumb
+            visible: !(hoverMovie.item && hoverMovie.item.status === Image.Ready)
+        }
+        // Decode just the hovered original. Unload it on exit or when the
+        // detail viewer opens so a large collection never plays all at once.
+        Loader {
+            id: hoverMovie
+            anchors.fill: art
+            active: tile.hot && !!tile.card.motion && !tile.host.otherMenus && !tile.host.dragging
+            sourceComponent: AnimatedImage {
+                objectName: "hoverAnimation"
+                source: tile.card.motion || ""
+                fillMode: Image.PreserveAspectFit
+                asynchronous: true
+                cache: false
+                playing: true
+            }
         }
         Rectangle {
             anchors.fill: parent

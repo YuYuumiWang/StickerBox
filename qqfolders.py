@@ -136,6 +136,47 @@ def list_previews(path: str) -> list[str]:
             if name.lower().endswith(".png") and Path(name).stem.casefold() not in known]
 
 
+def animation_candidates(identifiers: set[str]) -> dict[str, list[Path]]:
+    """Look up only named entries already in the catalogue, in personal caches.
+
+    A different local QQ profile or an older copy may hold the original.
+    Never use a filename extension as proof of either identity or animation.
+    """
+    if not identifiers:
+        return {}
+    matches = {}
+    seen = set()
+    for root in _roots():
+        if root in seen or not _local(root):
+            continue
+        seen.add(root)
+        try:
+            if not _folder(root):
+                continue
+            accounts = list(root.iterdir())
+        except OSError:
+            continue
+        for account in accounts:
+            if not account.name.isdecimal():
+                continue
+            folder = _personal_folder(str(account / _PERSONAL))
+            if folder is None:
+                continue
+            try:
+                originals = folder / "Ori"
+                if not _folder(originals):
+                    originals = folder
+                for f in originals.iterdir():
+                    key = f.stem.casefold()
+                    if key not in identifiers or f.suffix.lower() not in _PICTURES | {"", ".dat"}:
+                        continue
+                    if not f.is_symlink() and f.is_file():
+                        matches.setdefault(key, []).append(f)
+            except OSError:
+                continue
+    return matches
+
+
 def discover() -> list[dict]:
     """Locate original caches by account. Prefer configured root over backups."""
     sources = []
