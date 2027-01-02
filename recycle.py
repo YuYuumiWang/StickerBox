@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 
 HERE = Path(__file__).resolve().parent
 LOG = logging.getLogger("recycle")
@@ -19,8 +20,11 @@ RETRY_MS = 30_000
 
 
 def install(db):
-    if "removed_at" not in {r[1] for r in db.execute("PRAGMA table_info(stickers)")}:
+    columns = {r[1] for r in db.execute("PRAGMA table_info(stickers)")}
+    if "removed_at" not in columns:
         db.execute("ALTER TABLE stickers ADD COLUMN removed_at INTEGER")
+    if "removal_batch" not in columns:
+        db.execute("ALTER TABLE stickers ADD COLUMN removal_batch TEXT")
     # Older versions did not record when (or with what consent) an item was
     # removed. Leave these entries recoverable until a new confirmed deletion.
     db.execute("""CREATE INDEX IF NOT EXISTS trash_dates ON stickers(removed_at)
@@ -35,7 +39,7 @@ def move(db, key, digest):
     """Mark only the exact item the user just confirmed, never extend its deadline."""
     with db:
         db.execute("BEGIN IMMEDIATE")
-        return db.execute("""UPDATE stickers SET removed=1, removed_at=?
+        return db.execute("""UPDATE stickers SET removed=1, removed_at=?, removal_batch=NULL
                           WHERE id=? AND digest=? AND removed=0""",
                           (time.time_ns(), key, digest)).rowcount == 1
 
@@ -43,9 +47,49 @@ def move(db, key, digest):
 def restore(db, key):
     with db:
         db.execute("BEGIN IMMEDIATE")
-        return db.execute("""UPDATE stickers SET removed=0, removed_at=NULL
+        return db.execute("""UPDATE stickers SET removed=0, removed_at=NULL, removal_batch=NULL
                           WHERE id=? AND removed=1 AND (removed_at IS NULL OR removed_at>?)""",
                           (key, time.time_ns() - HOUR_NS)).rowcount == 1
+
+
+def active_items(db):
+    """Snapshot exactly which originals and favorites the user is confirming."""
+    return tuple(tuple(r) for r in db.execute(
+        "SELECT id,digest,star FROM stickers WHERE removed=0 ORDER BY id"))
+
+
+def move_all(db, expected):
+    """Move the whole confirmed set in one transaction, leaving earlier trash alone."""
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if not expected or active_items(db) != expected:
+            return ""
+        batch = uuid.uuid4().hex
+        count = db.execute("""UPDATE stickers SET removed=1, removed_at=?, removal_batch=?
+                              WHERE removed=0""", (time.time_ns(), batch)).rowcount
+        if count != len(expected):
+            raise sqlite3.IntegrityError("批量删除未完整执行")
+        return batch
+
+
+def latest_batch(db, cutoff):
+    row = db.execute("""SELECT removal_batch, count(*), max(removed_at) AS stamp
+                        FROM stickers WHERE removed=1 AND removed_at>? AND removal_batch IS NOT NULL
+                        GROUP BY removal_batch ORDER BY stamp DESC LIMIT 1""", (cutoff,)).fetchone()
+    if not row:
+        return {}
+    return dict(token=row[0], count=row[1], expiresAt=(row[2] + HOUR_NS + 999_999) // 1_000_000)
+
+
+def restore_batch(db, batch):
+    """Restore only the remaining members of one unexpired bulk operation."""
+    if not batch:
+        return 0
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        return db.execute("""UPDATE stickers SET removed=0, removed_at=NULL, removal_batch=NULL
+                             WHERE removed=1 AND removal_batch=? AND removed_at>?""",
+                          (batch, time.time_ns() - HOUR_NS)).rowcount
 
 
 def expired(row):

@@ -1,6 +1,7 @@
 """Run against disposable catalogues only. No live image or database is touched."""
 from contextlib import closing
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -43,6 +44,102 @@ class RecycleTests(unittest.TestCase):
 
     def move(self, key=1):
         self.assertTrue(recycle.move(self.db, key, self.get(key)["digest"]))
+
+    def add_more(self, count=2):
+        for i in range(count):
+            image = self.base / f"extra-{i}.png"
+            Image.new("RGB", (18, 12), (35, 72, i)).save(image)
+            self.assertEqual(self.lib.add(self.db, image), "added")
+
+    def test_clear_preserves_old_trash_and_restores_only_batch_after_restart(self):
+        self.add_more(3)
+        self.move(2)
+        prior = dict(self.get(2))
+        with self.db:
+            self.db.execute("UPDATE stickers SET removed=1,removed_at=NULL WHERE id=4")
+        snapshot = recycle.active_items(self.db)
+        self.clock.time_ns.return_value += 10_000_000_000
+        token = recycle.move_all(self.db, snapshot)
+        self.assertTrue(token)
+        self.assertFalse(recycle.active_items(self.db))
+        self.assertFalse(recycle.move_all(self.db, snapshot))
+        self.assertFalse(recycle.move_all(self.db, ()))
+        self.assertEqual(self.get(1)["removed_at"], self.get(3)["removed_at"])
+        self.assertEqual(dict(self.get(2)), prior)
+        self.assertIsNone(self.get(4)["removed_at"])
+        self.assertTrue(self.raw.is_file() and self.preview.is_file())
+        self.lib.setup()
+        with closing(self.lib.connect()) as reopened:
+            batch = recycle.latest_batch(reopened, self.start - recycle.HOUR_NS)
+            self.assertEqual((batch["token"], batch["count"]), (token, 2))
+            self.assertEqual(recycle.restore_batch(reopened, ""), 0)
+            self.assertEqual(recycle.restore_batch(reopened, token), 2)
+            self.assertEqual(recycle.restore_batch(reopened, token), 0)
+        self.assertEqual(dict(self.get()), dict(self.original))
+        self.assertEqual(dict(self.get(2)), prior)
+        self.assertTrue(self.get(4)["removed"])
+        self.clock.time_ns.return_value = self.end
+        self.assertEqual(recycle.due_keys(self.db), [2])
+
+    def test_clear_rejects_changed_set_even_when_counts_are_equal(self):
+        self.add_more()
+        self.move(3)
+        expected = recycle.active_items(self.db)
+        self.move(2)
+        self.assertTrue(recycle.restore(self.db, 3))
+        self.assertEqual(len(expected), len(recycle.active_items(self.db)))
+        self.assertFalse(recycle.move_all(self.db, expected))
+        expected = recycle.active_items(self.db)
+        with self.db:
+            self.db.execute("UPDATE stickers SET star=1-star WHERE id=3")
+        self.assertFalse(recycle.move_all(self.db, expected))
+        expected = recycle.active_items(self.db)
+        with self.db:
+            self.db.execute("UPDATE stickers SET digest=? WHERE id=3", ("a" * 64,))
+        self.assertFalse(recycle.move_all(self.db, expected))
+        self.assertEqual(len(recycle.active_items(self.db)), 2)
+
+    def test_batch_cannot_restore_an_individually_deleted_or_newer_item(self):
+        self.add_more()
+        first = recycle.move_all(self.db, recycle.active_items(self.db))
+        self.assertTrue(recycle.restore(self.db, 1))
+        self.move(1)  # Even an identical timestamp is not a batch identifier.
+        self.assertTrue(recycle.restore(self.db, 2))
+        self.clock.time_ns.return_value += 5
+        second = recycle.move_all(self.db, recycle.active_items(self.db))
+        self.assertNotEqual(first, second)
+        self.assertEqual(recycle.latest_batch(self.db, 0)["token"], second)
+        self.assertEqual(recycle.restore_batch(self.db, first), 1)
+        self.assertTrue(self.get(1)["removed"] and self.get(2)["removed"])
+        self.assertFalse(self.get(3)["removed"])
+        self.assertEqual(recycle.restore_batch(self.db, second), 1)
+        self.assertTrue(self.get(1)["removed"])
+
+    def test_batch_becomes_irrecoverable_at_the_exact_deadline(self):
+        self.add_more()
+        token = recycle.move_all(self.db, recycle.active_items(self.db))
+        self.clock.time_ns.return_value = self.end - 1
+        self.assertTrue(recycle.restore(self.db, 2))
+        self.assertEqual(recycle.latest_batch(self.db, self.start - 1)["count"], 2)
+        self.clock.time_ns.return_value = self.end
+        self.assertFalse(recycle.latest_batch(self.db, self.start))
+        self.assertEqual(recycle.restore_batch(self.db, token), 0)
+        self.assertEqual(recycle.purge(self.db, [1, 2, 3]), (2, 0))
+        self.assertIsNone(self.get(1))
+        self.assertTrue(self.lib.original(self.get(2)).is_file())
+        self.assertFalse(self.preview.exists() or self.raw.exists())
+        self.assertTrue(self.source.is_file())
+
+    def test_partial_bulk_move_is_rolled_back(self):
+        self.add_more()
+        items = recycle.active_items(self.db)
+        self.db.execute("""CREATE TEMP TRIGGER skip_one BEFORE UPDATE OF removed ON stickers
+                          WHEN NEW.id=2 BEGIN SELECT RAISE(IGNORE); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            recycle.move_all(self.db, items)
+        self.assertEqual(recycle.active_items(self.db), items)
+        self.assertFalse(recycle.latest_batch(self.db, 0))
+        self.assertIsNone(recycle.delay_ms(self.db))
 
     def test_precise_expiry_and_file_ownership(self):
         self.move()
@@ -136,10 +233,12 @@ class RecycleTests(unittest.TestCase):
         with self.db:
             self.db.execute("DROP INDEX trash_dates")
             self.db.execute("ALTER TABLE stickers DROP COLUMN removed_at")
+            self.db.execute("ALTER TABLE stickers DROP COLUMN removal_batch")
             self.db.execute("UPDATE stickers SET removed=1")
         self.lib.setup()
         self.lib.setup()
         self.assertIsNone(self.get()["removed_at"])
+        self.assertIsNone(self.get()["removal_batch"])
         self.assertIsNone(recycle.delay_ms(self.db))
         self.assertEqual(recycle.due_keys(self.db), [])
         self.assertTrue(recycle.restore(self.db, 1))

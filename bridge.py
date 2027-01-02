@@ -98,6 +98,7 @@ def search(params, ref):
         cutoff = time.time_ns() - recycle.HOUR_NS
         stats["deleted"] = db.execute(f"SELECT count(*) FROM stickers WHERE {restorable}",
                                       (cutoff,)).fetchone()[0]
+        stats["batch"] = recycle.latest_batch(db, cutoff) if section == "deleted" else {}
         tags = Counter(t for r in db.execute("SELECT tags FROM stickers WHERE removed=0 AND tags<>''")
                        for t in r[0].split())
         stats["tags"] = [dict(title=k, count=v) for k, v in tags.most_common()]
@@ -216,6 +217,7 @@ class Bridge(QObject):
         self._qq = []
         self._ticket = 0
         self._armed = None
+        self._clear = None
         self._retrying = False
         self._cleaning = False
         self._cleaned.connect(self._after_cleanup)
@@ -378,6 +380,7 @@ class Bridge(QObject):
 
     @Slot(int, result=int)
     def prepareRemoval(self, key):
+        self._clear = None
         r = self.row(key)
         if not r or r["removed"]:
             self.refresh()
@@ -386,6 +389,77 @@ class Bridge(QObject):
         self._ticket += 1
         self._armed = (self._ticket, key, r["digest"], time.monotonic() + 5)
         return self._ticket
+
+    @Slot(result="QVariantMap")
+    def prepareClear(self):
+        self._clear = self._armed = None
+        if self.busy:
+            self.notice.emit("正在处理图片，请完成后再试")
+            return {}
+        try:
+            with closing(lib.connect(timeout=.4)) as db:
+                items = recycle.active_items(db)
+        except sqlite3.Error:
+            self.notice.emit("暂时无法读取图库，请稍后重试")
+            return {}
+        if not items:
+            self.refresh()
+            self.notice.emit("图库中没有可删除的表情")
+            return {}
+        self._ticket += 1
+        self._clear = (self._ticket, items, time.monotonic() + 120)
+        return dict(ticket=self._ticket, total=len(items), stars=sum(bool(r[2]) for r in items))
+
+    @Slot(int)
+    def cancelClear(self, ticket):
+        if self._clear and self._clear[0] == ticket:
+            self._clear = None
+
+    @Slot(int, str, result=str)
+    def clearLibrary(self, ticket, confirmation):
+        pending, self._clear = self._clear, None
+        if (self.busy or not pending or pending[0] != ticket
+                or time.monotonic() >= pending[2] or confirmation != str(len(pending[1]))):
+            self.notice.emit("未删除任何表情，请重新核对图库数量")
+            return ""
+        try:
+            with closing(lib.connect(timeout=.4)) as db:
+                batch = recycle.move_all(db, pending[1])
+        except sqlite3.Error:
+            LOG.exception("批量移入回收站未完成")
+            self.notice.emit("无法写入图库，未删除任何表情")
+            return ""
+        if not batch:
+            self.refresh()
+            self.notice.emit("图库已变化，未删除任何表情，请重新确认")
+            return ""
+        self._armed = None
+        self._sample = []
+        self.ref_id += 1
+        self.ref = None
+        self._schedule_trash()
+        self.refresh()
+        return batch
+
+    @Slot(str, result=int)
+    def restoreBatch(self, batch):
+        try:
+            with closing(lib.connect(timeout=.4)) as db:
+                count = recycle.restore_batch(db, batch)
+        except sqlite3.Error:
+            LOG.exception("批量恢复未完成")
+            self.notice.emit("图库暂时不可写，请稍后重试")
+            return 0
+        self._schedule_trash()
+        self.refresh()
+        if not count:
+            self.notice.emit("这批表情已恢复或已到期")
+            return 0
+        if self.busy:
+            self._reindex = True
+        else:
+            self.begin([])
+        return count
 
     @Slot(int, bool, result=bool)
     @Slot(int, bool, int, result=bool)
@@ -637,6 +711,7 @@ class Bridge(QObject):
         if self.busy:
             self.notice.emit("正在处理上一批图片，请稍后再试")
             return
+        self._clear = None
         self.busy = True
         self.worker.submit(self.process, sources, recovery)
 

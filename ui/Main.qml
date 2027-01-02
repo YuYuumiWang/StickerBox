@@ -34,7 +34,7 @@ ApplicationWindow {
     property int sourceIndex: 0
     property bool searching: !!refImage || !!searchField.text.trim()
     property bool menus: picks.visible || otherMenus
-    readonly property bool otherMenus: viewer.visible || qqPanel.visible || imagePanel.visible || helpPanel.visible || imports.visible || sorts.visible || context.visible
+    readonly property bool otherMenus: viewer.visible || qqPanel.visible || imagePanel.visible || helpPanel.visible || clearPanel.visible || imports.visible || sorts.visible || context.visible
     onMenusChanged: if (menus && toast.visible) toast.close()
     property var tabs: [
         {name:"全部表情", value:"all", glyphName:"grid", count:stats.total || 0},
@@ -57,7 +57,10 @@ ApplicationWindow {
         interval: 1000; repeat: true; triggeredOnStart: true
         onTriggered: win.nowMs = Date.now()
     }
-    onActiveChanged: if (active && loaded) { nowMs = Date.now(); api.checkTrash() }
+    onActiveChanged: {
+        if (active && loaded) { nowMs = Date.now(); api.checkTrash() }
+        if (!active && clearPanel.visible) clearPanel.close()
+    }
     function refresh() {
         debounce.stop()
         api.filter(searchField.text,refImage ? "image" : mode,section,tag,order)
@@ -73,8 +76,16 @@ ApplicationWindow {
         resetSearch()
         grid.positionViewAtBeginning()
     }
-    function say(s, undoKey=0) {
+    function restoreBatch(token) {
+        const count = api.restoreBatch(token)
+        if (count) {
+            navigate("all", "")
+            say("已恢复本次删除的 " + count + " 张表情")
+        }
+    }
+    function say(s, undoKey=0, batch="") {
         toast.undoKey = undoKey
+        toast.batch = batch
         toastText.text = s
         toast.open()
         fade.restart()
@@ -202,7 +213,7 @@ ApplicationWindow {
             x: 13; width: parent.width - 26; spacing: 4
             anchors.bottom: parent.bottom; anchors.bottomMargin: 18
             Nav { objectName: "trashNav"; glyphName: "trash"; text: "回收站"; number: win.stats.deleted || 0; width: parent.width; selected: win.section === "deleted"; onClicked: win.navigate("deleted","") }
-            Btn { width: parent.width; alignLeft: true; text: "使用帮助"; height: 40; glyphName: "help"; onClicked: helpPanel.open() }
+            Btn { objectName: "helpButton"; width: parent.width; alignLeft: true; text: "使用帮助"; height: 40; glyphName: "help"; onClicked: helpPanel.open() }
             Item {width: 1; height: 4}
             Rectangle {
                 width: parent.width-6; x:3; height: 66; radius: 11; color: "#ffffff"; border.color: "#e7e9f2"
@@ -310,6 +321,15 @@ ApplicationWindow {
             spacing: 5
             Text { visible: win.searching; anchors.verticalCenter: parent.verticalCenter; font.pixelSize: 12; color: "#858da3"
                 text: win.refImage ? "按相似程度排序 · 最多 60 张" : win.mode === "text" ? "按文字匹配排序" : win.mode==="visual" ? "按画面相关性排序 · 最多 60 张" : (win.stats.literal||0)+" 张文字匹配 · "+Math.max(0,(win.stats.shown||0)-(win.stats.literal||0))+" 张画面推荐" }
+            Btn {
+                objectName: "restoreBatch"
+                readonly property var batch: win.stats.batch || ({})
+                visible: win.section === "deleted" && !win.searching && !!batch.token && batch.expiresAt > win.nowMs
+                kind: "soft"; glyphName: "restore"; height: 34; fsize: 13
+                text: "恢复上次批量删除的 " + (batch.count || 0) + " 张"
+                tip: "只恢复这批表情，单独删除的表情留在回收站"
+                onClicked: win.restoreBatch(batch.token)
+            }
             Btn { visible: !win.searching && win.section!=="recent" && win.section!=="deleted"; id: sortBtn; glyphName: "sort"; text: win.sortLabel; fsize: 13; height:34; onClicked: sorts.open() }
             Btn { height: 34; glyphName: win.compact ? "grid" : "compact"; tip: win.compact ? "大图模式" : "紧凑模式"; onClicked: win.compact=!win.compact }
         }
@@ -521,28 +541,43 @@ ApplicationWindow {
             Btn { text:"打开图库文件夹"; glyphName:"folder"; kind:"soft"; onClicked:api.folder() }
             Btn { text:"补全索引"; visible:!!win.stats.visualReady && win.stats.indexed < win.stats.total; enabled: !win.phase; onClicked:api.retry() }
         }
+        Btn {
+            objectName: "clearLibrary"; anchors.right: parent.right; anchors.bottom: parent.bottom
+            anchors.margins: 24; text: "全部删除"; tint: "#69738a"; fsize: 13
+            tip: win.phase ? "正在处理图片，请稍后再试" : "将本机图库的全部表情移入回收站"
+            enabled: win.loaded && win.stats.total > 0 && !win.phase
+            onClicked: {
+                const plan = api.prepareClear()
+                if (!plan.ticket) return
+                helpPanel.close()
+                clearPanel.show(plan)
+            }
+        }
         Btn {glyphName:"close"; anchors.right:parent.right; anchors.top:parent.top; anchors.margins:18; onClicked:helpPanel.close()}
     }
+    ClearLibrary { id: clearPanel; host: win }
     Popup {
         id: toast
         property int undoKey: 0
+        property string batch: ""
+        readonly property bool canUndo: undoKey !== 0 || !!batch
         parent: Overlay.overlay
         z: 1000
         x: Math.round((win.width-width)/2)
         y: win.menus ? Math.max(8, (win.height-viewer.height)/2 + 64) : win.height-height-35
-        horizontalPadding: 16; verticalPadding: undoKey ? 9 : 15
+        horizontalPadding: 16; verticalPadding: canUndo ? 9 : 15
         closePolicy: Popup.NoAutoClose
         background: Rectangle { radius: 12; color: "#ee22263c" }
         contentItem: Row {
             spacing: 12
             Text { id: toastText; anchors.verticalCenter: parent.verticalCenter; color: "white"; font.pixelSize: 14 }
             Btn {
-                objectName: "undoTrash"; visible: toast.undoKey !== 0
+                objectName: "undoTrash"; visible: toast.canUndo
                 height: 31; side: 15; text: "撤销"; glyphName: "restore"
                 kind: "soft"; bold: true; rounding: 8; fsize: 13
-                onClicked: api.remove(toast.undoKey,false)
+                onClicked: toast.batch ? win.restoreBatch(toast.batch) : api.remove(toast.undoKey,false)
             }
         }
     }
-    Timer {id:fade; interval:toast.undoKey ? 5000 : 2450; onTriggered:toast.close()}
+    Timer {id:fade; interval:toast.canUndo ? 5000 : 2450; onTriggered:toast.close()}
 }
